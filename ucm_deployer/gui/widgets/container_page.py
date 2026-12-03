@@ -40,7 +40,7 @@ from ...core.container_manager import (ContainerCreateConfig,
                                        write_ucm_config_file)
 from ...core.docker_manager import DockerError, DockerManager
 from ...core.models import DeviceType, UCMInfo, VolumeMount
-from ...core.shell import shq
+from ...core.shell import fstab_mount_script, shq
 from ...core.ssh_client import SSHClient
 from ..state import AppContext
 from .common import (ParallelTaskPanel, QuickTask, RemoteDirDialog,
@@ -650,12 +650,15 @@ class ContainerPage(QWidget):
         dlg.exec()
 
     def _remote_mount_execute(self, dlg, server) -> None:
-        """在宿主机执行对话框生成的挂载命令；成功后把目录加入映射表。"""
+        """写入 /etc/fstab 并按条目挂载；成功后把目录加入映射表。
+
+        脚本内先备份/查重写入 fstab 条目，再按条目 mount（立即生效）；
+        挂载等任一步失败自动回滚 fstab，等效于「挂载失败不写入」。
+        """
         err = dlg.validate()
         if err:
             QMessageBox.warning(dlg, "参数错误", err)
             return
-        cmd = dlg.mount_command()
         d = dlg.local_dir()
         dlg.mount_btn.setEnabled(False)
 
@@ -665,14 +668,13 @@ class ContainerPage(QWidget):
                 if not res.ok:
                     raise RuntimeError(
                         f"创建挂载目录失败：{res.stderr or res.stdout}")
-                res = ssh.exec(cmd, timeout=60)
+                script = fstab_mount_script(dlg.fstab_entry(), d)
+                res = ssh.exec(script, timeout=180)
                 if not res.ok:
                     raise RuntimeError(
-                        f"挂载命令执行失败：\n{cmd}\n{res.stderr or res.stdout}")
-                chk = ssh.exec(f"mountpoint -q {shq(d)}", timeout=15)
-                if not chk.ok:
-                    raise RuntimeError(
-                        "挂载命令已执行，但 mountpoint -q 未检测到挂载点")
+                        "挂载失败（/etc/fstab 已自动回滚）：\n"
+                        + (res.stderr or res.stdout or "未知原因"))
+                return None
 
         def on_done(result, error):
             dlg.mount_btn.setEnabled(True)

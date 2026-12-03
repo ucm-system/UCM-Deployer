@@ -1077,8 +1077,9 @@ def test_container_page_mount_context_menu_and_rename(qapp, tmp_path):
 
 
 def test_container_page_remote_mount_nfs(qapp, tmp_path, fake_ssh):
-    """新增远端挂载（NFS over RDMA）：命令预览正确；挂载成功后
-    mkdir -p → mount → mountpoint 校验，并把目录加入映射表（KV Cache）。"""
+    """新增远端挂载（NFS over RDMA）：命令预览正确；执行时写入 fstab
+    并按条目挂载（mkdir → fstab+mount 脚本），成功后把目录加入映射表
+    （KV Cache）。"""
     from ucm_deployer.core.models import ServerInfo
     from ucm_deployer.core.server_registry import ServerRegistry
     from ucm_deployer.gui.state import AppContext
@@ -1086,8 +1087,7 @@ def test_container_page_remote_mount_nfs(qapp, tmp_path, fake_ssh):
     from ucm_deployer.gui.widgets.container_page import ContainerPage
 
     fake_ssh.add_default(r"^mkdir -p /mnt/fs1", stdout="")
-    fake_ssh.add_default(r"^mount -t nfs", stdout="")
-    fake_ssh.add_default(r"^mountpoint -q", stdout="")
+    fake_ssh.add_default(r'cp -p "\$FSTAB"', stdout="")
 
     ctx = AppContext(ServerRegistry(tmp_path))
     s = ServerInfo.create(name="n1", host="127.0.0.1")
@@ -1139,10 +1139,9 @@ def test_container_page_remote_mount_nfs(qapp, tmp_path, fake_ssh):
     assert page.mount_table.item(0, 2).text() == "/mnt/fs1"
     cmds = [c.executed_command for c in fake_ssh.instances[0].channels]
     assert any("mkdir -p /mnt/fs1" in c for c in cmds), cmds
-    assert any(c.startswith("mount -t nfs -o vers=3,nolock,proto=rdma,"
-                            "nconnect=8 192.168.1.10:/fs1 /mnt/fs1")
-               for c in cmds), cmds
-    assert any(c.startswith("mountpoint -q") for c in cmds), cmds
+    script = next(c for c in cmds if "trap rollback ERR" in c)
+    assert 'mount "$DIR"' in script and 'mountpoint -q "$DIR"' in script
+    assert "192.168.1.10:/fs1" in script and "_netdev,nofail" in script
 
 
 def test_container_page_remote_mount_dtfs(qapp, tmp_path, fake_ssh,
@@ -1188,6 +1187,100 @@ def test_container_page_remote_mount_dtfs(qapp, tmp_path, fake_ssh,
 
     assert warnings and "挂载" in warnings[0], warnings
     assert page.mount_table.rowCount() == 0
+
+
+def test_container_page_remote_mount_fstab(qapp, tmp_path, fake_ssh):
+    """新增远端挂载默认写入 /etc/fstab：脚本含备份/查重/防护选项条目，
+    并按 fstab 条目立即挂载；成功后目录自动加入映射表；弹框无复选框。"""
+    from PySide6.QtWidgets import QCheckBox
+
+    from ucm_deployer.core.models import ServerInfo
+    from ucm_deployer.core.server_registry import ServerRegistry
+    from ucm_deployer.gui.state import AppContext
+    from ucm_deployer.gui.widgets.common import RemoteMountDialog
+    from ucm_deployer.gui.widgets.container_page import ContainerPage
+
+    fake_ssh.add_default(r"^mkdir -p /mnt/fs1", stdout="")
+    fake_ssh.add_default(r'cp -p "\$FSTAB"',
+                         stdout="[fstab] 已写入 /etc/fstab")
+
+    ctx = AppContext(ServerRegistry(tmp_path))
+    s = ServerInfo.create(name="n1", host="127.0.0.1")
+    ctx.selected = [s]
+    page = ContainerPage(ctx)
+
+    dlg = RemoteMountDialog(page)
+    assert dlg.findChildren(QCheckBox) == []     # 不再询问，默认写入
+    dlg.peer_edit.setText("192.168.1.10")
+    dlg.fs_edit.setText("fs1")
+    dlg.dir_edit.setText("/mnt/fs1")
+    entry = ("192.168.1.10:/fs1  /mnt/fs1  nfs  "
+             "vers=3,nolock,proto=rdma,nconnect=8,_netdev,nofail  0  0")
+    assert dlg.fstab_entry() == entry
+
+    page._remote_mount_execute(dlg, s)
+    import time as _t
+    deadline = _t.time() + 15
+    while page._quick_tasks and _t.time() < deadline:
+        qapp.processEvents()
+        _t.sleep(0.05)
+    qapp.processEvents()
+
+    # fstab 写入脚本包含备份/查重/校验/完整条目，并按条目立即挂载
+    cmds = [c.executed_command for c in fake_ssh.instances[0].channels]
+    script = next(c for c in cmds if "trap rollback ERR" in c)
+    assert "trap rollback ERR" in script
+    assert "sed -E -i" in script and "/mnt/fs1" in script
+    assert "findmnt --verify" in script
+    assert "192.168.1.10:/fs1" in script and "_netdev,nofail" in script
+    assert ",bg" not in script
+    assert 'mount "$DIR"' in script and 'mountpoint -q "$DIR"' in script
+    assert page.mount_table.rowCount() == 1
+    assert page.mount_table.item(0, 0).text() == "KV Cache"
+
+
+def test_container_page_remote_mount_fstab_rollback(qapp, tmp_path, fake_ssh,
+                                                    monkeypatch):
+    """写入/挂载失败：脚本自动回滚 fstab（等效失败不写入），
+    目录不加入映射表并弹窗提示。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    from ucm_deployer.core.models import ServerInfo
+    from ucm_deployer.core.server_registry import ServerRegistry
+    from ucm_deployer.gui.state import AppContext
+    from ucm_deployer.gui.widgets.common import RemoteMountDialog
+    from ucm_deployer.gui.widgets.container_page import ContainerPage
+
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox, "warning",
+        staticmethod(lambda *a, **k: (warnings.append(a[2] if len(a) > 2 else ""),
+                                      QMessageBox.StandardButton.Ok)[1]))
+
+    fake_ssh.add_default(r"^mkdir -p /mnt/fs1", stdout="")
+    fake_ssh.add_default(r'cp -p "\$FSTAB"', stdout="permission denied",
+                         exit_code=1)
+
+    ctx = AppContext(ServerRegistry(tmp_path))
+    s = ServerInfo.create(name="n1", host="127.0.0.1")
+    ctx.selected = [s]
+    page = ContainerPage(ctx)
+
+    dlg = RemoteMountDialog(page)
+    dlg.peer_edit.setText("192.168.1.10")
+    dlg.fs_edit.setText("fs1")
+    dlg.dir_edit.setText("/mnt/fs1")
+    page._remote_mount_execute(dlg, s)
+    import time as _t
+    deadline = _t.time() + 15
+    while page._quick_tasks and _t.time() < deadline:
+        qapp.processEvents()
+        _t.sleep(0.05)
+    qapp.processEvents()
+
+    # 失败 → fstab 已回滚（无残留条目）、目录不加入映射表、明确提示
+    assert page.mount_table.rowCount() == 0
+    assert warnings and "已自动回滚" in warnings[0], warnings
 
 
 def test_check_container_ucm_status_messages(qapp, tmp_path, fake_ssh,
