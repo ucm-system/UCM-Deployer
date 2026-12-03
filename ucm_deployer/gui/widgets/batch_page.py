@@ -70,7 +70,7 @@ from ...core.container_manager import (UCM_CONFIG_DEFAULT_PATH,
 from ...core.docker_manager import DockerManager, validate_image_ref
 from ...core.device_detector import summarize_env_status
 from ...core.models import ServerInfo, VolumeMount
-from ...core.shell import shq
+from ...core.shell import fstab_mount_script, shq
 from ..state import AppContext
 from .common import ParallelTaskPanel, RemoteMountDialog, attach_resize_grip
 
@@ -990,12 +990,16 @@ class BatchPage(QWidget):
         dlg.exec()
 
     def _remote_mount_execute(self, dlg, servers) -> None:
-        """在全部勾选目标宿主机上并行执行挂载；成功后把目录加入映射表。"""
+        """在全部勾选目标宿主机上并行写入 fstab 并挂载；成功后加入映射表。
+
+        每台执行同一脚本：备份/查重写入 fstab 条目 → 按条目 mount
+        （立即生效）→ mountpoint 复验；任一失败自动回滚 fstab，
+        等效于「挂载失败不写入」。
+        """
         err = dlg.validate()
         if err:
             QMessageBox.warning(dlg, "参数错误", err)
             return
-        cmd = dlg.mount_command()
         d = dlg.local_dir()
         dlg.mount_btn.setEnabled(False)
         outcome: Dict[str, Tuple[bool, str]] = {}
@@ -1007,15 +1011,14 @@ class BatchPage(QWidget):
                 if not res.ok:
                     raise RuntimeError(
                         f"创建挂载目录失败：{res.stderr or res.stdout}")
-                tctx.progress(30, "执行挂载命令")
-                res = ssh.exec(cmd, timeout=60)
+                tctx.progress(30, "写入 /etc/fstab 并挂载（开机自动挂载）")
+                script = fstab_mount_script(dlg.fstab_entry(), d)
+                res = ssh.exec(script, timeout=180)
                 if not res.ok:
                     raise RuntimeError(
-                        f"挂载命令执行失败：\n{cmd}\n{res.stderr or res.stdout}")
-                chk = ssh.exec(f"mountpoint -q {shq(d)}", timeout=15)
-                if not chk.ok:
-                    raise RuntimeError(
-                        "挂载命令已执行，但 mountpoint -q 未检测到挂载点")
+                        "挂载失败（/etc/fstab 已自动回滚）：\n"
+                        + (res.stderr or res.stdout or "未知原因"))
+                tctx.log("✓ 已写入 /etc/fstab 并挂载生效（开机自动挂载）")
                 outcome[server.id] = (True, "挂载成功")
                 tctx.progress(100, "挂载完成")
             return fn

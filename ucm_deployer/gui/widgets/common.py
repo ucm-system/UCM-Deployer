@@ -617,6 +617,12 @@ class RemoteMountDialog(QDialog):
         font.setStyleHint(QFont.Monospace)
         self.cmd_preview.setFont(font)
 
+        self.fstab_hint = QLabel(
+            "✓ 挂载成功后自动写入 /etc/fstab（开机自动挂载）：自动备份/查重，"
+            "并按 fstab 条目立即挂载；任一失败自动回滚，等效于失败不写入")
+        self.fstab_hint.setWordWrap(True)
+        self.fstab_hint.setProperty("role", "hint")
+
         self.mount_btn = QPushButton(ok_text)
         self.mount_btn.setProperty("accent", True)
         cancel_btn = QPushButton("取消")
@@ -643,6 +649,7 @@ class RemoteMountDialog(QDialog):
         layout.addWidget(risk)
         layout.addWidget(QLabel("挂载命令（随输入实时生成，将在宿主机上执行）："))
         layout.addWidget(self.cmd_preview)
+        layout.addWidget(self.fstab_hint)
         btns = QHBoxLayout()
         btns.addStretch(1)
         btns.addWidget(cancel_btn)
@@ -702,6 +709,19 @@ class RemoteMountDialog(QDialog):
 
     def local_dir(self) -> str:
         return self.dir_edit.text().strip()
+
+    def fstab_entry(self) -> str:
+        """生成 /etc/fstab 条目（自动带 _netdev/nofail 防护选项）。"""
+        fs = self.fs_edit.text().strip() or "fs1"
+        d = self.local_dir() or f"/mnt/{fs}"
+        if self.mode_combo.currentIndex() == 0:
+            peer = self.peer_edit.text().strip()
+            return (f"{peer}:/{fs}  {d}  nfs  "
+                    f"vers=3,nolock,proto=rdma,nconnect=8,_netdev,nofail"
+                    f"  0  0")
+        peer = self.peer_edit.text().strip()
+        return (f"/{fs}  {d}  dtfs  "
+                f"rw,eventual,cid={peer},dn=dns_local,_netdev,nofail  0  0")
 
 
 # 挂载到这些目录（本身或其子路径）会遮蔽宿主机系统/应用文件，

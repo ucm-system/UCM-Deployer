@@ -72,7 +72,7 @@
 
     - 支持两种方式：**NFS over RDMA**（参数：远端 IP / 远端 fs 名 / 本地挂载目录，命令模板 `mount -t nfs -o vers=3,nolock,proto=rdma,nconnect=8 <IP>:/<fs> <本地目录>`）与 **DTFS**（参数：远端 CID / 远端 fs 名 / 本地挂载目录，命令模板 `mount -t dtfs -o rw,eventual,cid=<CID>,dn=dns_local /<fs> <本地目录>`）；
     - 本地挂载目录默认 `/mnt/<fs 名>`，各目标上不存在时自动 `mkdir -p` 创建；
-    - 挂载命令随输入实时生成，点「💾 在 N 台目标上挂载」后逐台并行执行：`mkdir -p` → 挂载 → `mountpoint -q` 校验，结果写入各服务器日志页签；
+    - 挂载命令随输入实时生成，点「💾 在 N 台目标上挂载」后逐台并行执行：`mkdir -p` → **写入 `/etc/fstab` 并按条目挂载**（开机自动挂载，自动带 `_netdev,nofail` 防护选项 + 备份/查重；挂载等任一步失败自动回滚，等效不写入），结果写入各服务器日志页签；
     - 有任一目标成功即把本地目录加入映射表（类型可选 KV Cache / 模型 / 自定义，默认 KV Cache 映射到容器内相同路径）；部分失败时弹窗列出失败服务器（可用「🔎 批量校验」复核）。
 
 - **Ascend 目标**逐台现场探测实际存在的设备节点（`/dev/davinci*`、`/dev/ummu` 等，存在时自动 `--privileged`）与驱动/工具挂载；
