@@ -376,3 +376,29 @@ def test_ensure_container_removed_rm_failure_raises(fake_ssh):
     with pytest.raises(DockerError, match="删除旧容器"):
         ensure_container_removed(ssh, DockerManager(ssh), "ucm-vllm",
                                  recreate=True)
+
+def test_fstab_mount_script():
+    """fstab 写入+挂载脚本：备份/查重/heredoc 条目/校验/按条目挂载；
+    点号转义；不执行全量 mount -a。"""
+    from ucm_deployer.core.shell import fstab_mount_script
+
+    entry = ("192.168.1.10:/fs1  /mnt/fs1  nfs  "
+             "vers=3,nolock,proto=rdma,nconnect=8,_netdev,nofail  0  0")
+    script = fstab_mount_script(entry, "/mnt/fs1")
+    assert "cp -p \"$FSTAB\"" in script
+    assert "trap rollback ERR" in script
+    assert "trap - ERR" in script
+    assert "cat >> \"$FSTAB\" <<'UCM_FSTAB_EOF'" in script
+    assert entry in script
+    assert "findmnt --verify --fstab --tab-file" in script
+    assert "mount -a" not in script            # 不做全量挂载
+    # 未挂载时按 fstab 条目挂载（立即生效），并复验挂载点
+    assert 'if ! mountpoint -q "$DIR"; then' in script
+    assert 'mount "$DIR"' in script
+    assert 'mountpoint -q "$DIR"' in script
+    assert "[[:space:]]/mnt/fs1([[:space:]]|$)" in script
+
+    # 挂载点含点号时按字面匹配（转义），避免 sed 误删其他行
+    script = fstab_mount_script(entry, "/mnt/fs.1")
+    assert "\\." in script
+    assert "[[:space:]]/mnt/fs.1(" not in script

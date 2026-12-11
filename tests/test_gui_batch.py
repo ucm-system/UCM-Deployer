@@ -406,8 +406,8 @@ def test_batch_page_mount_context_menu_and_remote_btn(qapp, tmp_path):
 
 
 def test_batch_page_remote_mount(qapp, tmp_path, fake_ssh):
-    """批量新增远端挂载：在勾选目标宿主机上 mkdir -p → mount → mountpoint，
-    成功后目录加入映射表（KV Cache，同路径锁定）。"""
+    """批量新增远端挂载：在勾选目标宿主机上 mkdir -p → fstab 写入并按条目
+    挂载，成功后目录加入映射表（KV Cache）。"""
     from ucm_deployer.gui.widgets.common import RemoteMountDialog
 
     page = make_page(qapp, tmp_path)
@@ -417,8 +417,7 @@ def test_batch_page_remote_mount(qapp, tmp_path, fake_ssh):
     check_target(page, servers[1], qapp)
 
     fake_ssh.add_default(r"^mkdir -p /mnt/fs1", stdout="")
-    fake_ssh.add_default(r"^mount -t nfs", stdout="")
-    fake_ssh.add_default(r"^mountpoint -q", stdout="")
+    fake_ssh.add_default(r'cp -p "\$FSTAB"', stdout="")
 
     dlg = RemoteMountDialog(page, title="批量新增远端挂载")
     dlg.peer_edit.setText("192.168.1.10")
@@ -435,9 +434,49 @@ def test_batch_page_remote_mount(qapp, tmp_path, fake_ssh):
     for inst in fake_ssh.instances:
         cmds = [c.executed_command for c in inst.channels]
         assert any("mkdir -p /mnt/fs1" in c for c in cmds), cmds
-        assert any(c.startswith("mount -t nfs") and "192.168.1.10:/fs1" in c
-                   for c in cmds), cmds
-        assert any(c.startswith("mountpoint -q") for c in cmds), cmds
+        script = next(c for c in cmds if "trap rollback ERR" in c)
+        assert 'mount "$DIR"' in script and "192.168.1.10:/fs1" in script
+
+
+def test_batch_page_remote_mount_fstab(qapp, tmp_path, fake_ssh,
+                                       monkeypatch):
+    """批量远端挂载：每台各自写入 /etc/fstab 并立即挂载（开机自动挂载）。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    from ucm_deployer.gui.widgets.common import RemoteMountDialog
+
+    warnings = []
+    monkeypatch.setattr(
+        QMessageBox, "warning",
+        staticmethod(lambda *a, **k: (warnings.append(a[2] if len(a) > 2 else ""),
+                                      QMessageBox.StandardButton.Ok)[1]))
+
+    page = make_page(qapp, tmp_path)
+    servers = add_servers(page.ctx, 2)
+    page.refresh_servers()
+    check_target(page, servers[0], qapp)
+    check_target(page, servers[1], qapp)
+
+    fake_ssh.add_default(r"^mkdir -p /mnt/fs1", stdout="")
+    fake_ssh.add_default(r'cp -p "\$FSTAB"',
+                         stdout="[fstab] 已写入 /etc/fstab")
+
+    dlg = RemoteMountDialog(page, title="批量新增远端挂载")
+    dlg.peer_edit.setText("192.168.1.10")
+    dlg.fs_edit.setText("fs1")
+
+    page._remote_mount_execute(dlg, servers)
+    assert _wait_panel(page.panel, qapp)
+
+    # 每台目标都执行了 fstab 写入脚本（含备份、条目与按条目挂载）
+    for inst in fake_ssh.instances:
+        cmds = [c.executed_command for c in inst.channels]
+        script = next(c for c in cmds if "trap rollback ERR" in c)
+        assert "192.168.1.10:/fs1" in script and "_netdev,nofail" in script
+        assert 'mount "$DIR"' in script and 'mountpoint -q "$DIR"' in script
+    # 无任何告警弹窗（全部成功）
+    assert warnings == [], warnings
+    assert page.mount_table.rowCount() == 1
 
 
 def test_batch_page_ucm_config_write(qapp, tmp_path, fake_ssh):
